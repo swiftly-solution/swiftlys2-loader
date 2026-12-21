@@ -1,0 +1,157 @@
+name: Build
+
+on:
+  push:
+    branches:
+      - main
+      - beta
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: write
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+
+jobs:
+  versioning:
+    runs-on: ubuntu-latest
+    outputs:
+      semVer: ${{ steps.version_step.outputs.semVer }}
+      informationalVersion: ${{ steps.version_step.outputs.informationalVersion }}
+      preReleaseLabel: ${{ steps.version_step.outputs.preReleaseLabel }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Determine Version
+        id: version_step
+        run: python3 versioning/version.py --github-output "$GITHUB_OUTPUT"
+
+  linux:
+    needs: versioning
+    runs-on: ubuntu-latest
+    container:
+      image: registry.gitlab.steamos.cloud/steamrt/sniper/sdk
+    env:
+      DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: 1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: Publish
+        run: >
+          dotnet publish Loader.csproj -c Release -r linux-x64 -o publish
+          -p:CppCompilerAndLinker=gcc-14
+          -p:Version=${{ needs.versioning.outputs.semVer }}
+          -p:InformationalVersion=${{ needs.versioning.outputs.informationalVersion }}
+          -p:IncludeSourceRevisionInInformationalVersion=false
+      - name: Stage package
+        run: |
+          mkdir -p package/addons/swiftlys2/bin/linuxsteamrt64
+          cp publish/server.so package/addons/swiftlys2/bin/linuxsteamrt64/libserver.so
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: swiftlys2_loader_linux
+          path: package
+          if-no-files-found: error
+
+  windows:
+    needs: versioning
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: Publish
+        run: >
+          dotnet publish Loader.csproj -c Release -r win-x64 -o publish
+          -p:Version=${{ needs.versioning.outputs.semVer }}
+          -p:InformationalVersion=${{ needs.versioning.outputs.informationalVersion }}
+          -p:IncludeSourceRevisionInInformationalVersion=false
+      - name: Stage package
+        shell: bash
+        run: |
+          mkdir -p package/addons/swiftlys2/bin/win64 pdb/addons/swiftlys2/bin/win64
+          cp publish/server.dll package/addons/swiftlys2/bin/win64/
+          cp publish/server.pdb pdb/addons/swiftlys2/bin/win64/
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: swiftlys2_loader_windows
+          path: package
+          if-no-files-found: error
+      - name: Upload PDB
+        uses: actions/upload-artifact@v4
+        with:
+          name: swiftlys2_loader_windows_pdb
+          path: pdb
+          if-no-files-found: error
+
+  releasing:
+    if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/beta') }}
+    needs: [versioning, linux, windows]
+    runs-on: ubuntu-latest
+    env:
+      TAG_NAME: v${{ needs.versioning.outputs.semVer }}
+      LINUX_FOLDER: swiftlys2-loader-linux-v${{ needs.versioning.outputs.semVer }}
+      WINDOWS_FOLDER: swiftlys2-loader-windows-v${{ needs.versioning.outputs.semVer }}
+      GH_TOKEN: ${{ secrets.SWIFTLYCHAN_PAT || github.token }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ env.GH_TOKEN }}
+      - name: Create tag
+        run: |
+          git config --global user.name "swiftlychan"
+          git config --global user.email "swiftlychan@swiftlys2.net"
+          # Rerunning a build for an already tagged commit is a no-op.
+          if git rev-parse -q --verify "refs/tags/$TAG_NAME" >/dev/null; then
+            exit 0
+          fi
+          git tag -a "$TAG_NAME" -m "Release $TAG_NAME"
+          git push origin "$TAG_NAME"
+      - name: Download Linux package
+        uses: actions/download-artifact@v4
+        with:
+          name: swiftlys2_loader_linux
+          path: ${{ env.LINUX_FOLDER }}
+      - name: Download Windows package
+        uses: actions/download-artifact@v4
+        with:
+          name: swiftlys2_loader_windows
+          path: ${{ env.WINDOWS_FOLDER }}
+      - name: Download Windows PDB
+        uses: actions/download-artifact@v4
+        with:
+          name: swiftlys2_loader_windows_pdb
+          path: ${{ env.WINDOWS_FOLDER }}-pdb
+      - name: Create zips
+        run: |
+          zip -r "$LINUX_FOLDER.zip" "$LINUX_FOLDER"
+          zip -r "$WINDOWS_FOLDER.zip" "$WINDOWS_FOLDER"
+          zip -r "$WINDOWS_FOLDER-pdb.zip" "$WINDOWS_FOLDER-pdb"
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ env.GH_TOKEN }}
+          generate_release_notes: true
+          files: |
+            ${{ env.LINUX_FOLDER }}.zip
+            ${{ env.WINDOWS_FOLDER }}.zip
+            ${{ env.WINDOWS_FOLDER }}-pdb.zip
+          prerelease: ${{ needs.versioning.outputs.preReleaseLabel != '' }}
+          tag_name: ${{ env.TAG_NAME }}
+          name: ${{ env.TAG_NAME }}

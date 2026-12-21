@@ -1,0 +1,18 @@
+using System.Runtime.InteropServices;
+
+namespace SwiftlyS2.Loader.Utils;
+
+public static class Strings
+{
+    public static string CreateCSharpString(nint cstrPtr, int length)
+    {
+        if (cstrPtr == 0 || length == 0) return "";
+        return Marshal.PtrToStringUTF8(cstrPtr, length);
+    }
+
+    public static string CreateCSharpString(nint cstrPtr)
+    {
+        if (cstrPtr == 0) return "";
+        return Marshal.PtrToStringUTF8(cstrPtr) ?? "(null)";
+    }
+}
